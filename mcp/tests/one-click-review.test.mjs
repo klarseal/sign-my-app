@@ -117,8 +117,8 @@ test('review 2: zero removals report no change and filtered revocation preserves
 
 test('review 3: manual Claude marketplace install is pinned to the release', () => {
   const guide = readFileSync(new URL('../INSTALL-FOR-AGENTS.md', import.meta.url), 'utf8');
-  assert.match(guide, /klarseal\/sign-my-app#v1\.1\.0/);
-  assert.doesNotMatch(guide, /--marketplace klarseal\/sign-my-app(?!#v1\.1\.0)/);
+  assert.match(guide, /klarseal\/sign-my-app#v1\.1\.1/);
+  assert.doesNotMatch(guide, /--marketplace klarseal\/sign-my-app(?!#v1\.1\.1)/);
 });
 
 test('review 4: drive children and profile roots cannot be allowed output folders', () => {

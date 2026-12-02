@@ -53,6 +53,10 @@ function Invoke-McpSigning($Request) {
             & (Join-Path $scripts 'Test-Signature.ps1') -FilePath $plan.File -RequireTimestamp
             $signature = Get-AuthenticodeSignature -LiteralPath $plan.File
             if (-not $signature.TimeStamperCertificate) { throw 'Timestamp missing. Do not release.' }
+            # Success only for exactly the bytes signed and verified here, under the approved certificate.
+            if ((Get-SigningHash $plan.File) -ne $comparison.SignedSHA256 -or $signature.SignerCertificate.Thumbprint -ne $plan.Thumbprint) {
+                throw 'The file in place is not the one just signed with the approved certificate. Do not release it; check the file and sign it again.'
+            }
             [pscustomobject]@{ File = $plan.File; Publisher = $signature.SignerCertificate.Subject;
                 SHA256 = (Get-FileHash -LiteralPath $plan.File -Algorithm SHA256).Hash; ApprovedSHA256 = $plan.SHA256; TimestampUrl = $plan.TimestampUrl;
                 Thumbprint = $signature.SignerCertificate.Thumbprint; TimestampSigner = $signature.TimeStamperCertificate.Subject;

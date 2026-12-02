@@ -58,6 +58,10 @@ function Resolve-LocalSigningFile([string]$FilePath, [string]$BaseDirectory) {
     }
     $full = [IO.Path]::GetFullPath($FilePath)
     if ($full -notmatch '^[a-z]:\\') { throw 'Use a local drive path.' }
+    # Checked again here: a drive letter can be remapped to a share after Node checked it.
+    if (([IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))).DriveType -eq [IO.DriveType]::Network) {
+        throw 'Use a file on a local drive. Network shares and mapped network drives are not allowed.'
+    }
     $current = [IO.Path]::GetPathRoot($full)
     foreach ($part in $full.Substring($current.Length).Split('\')) {
         $current = Join-Path $current $part
@@ -308,6 +312,36 @@ function Read-SigningConfirmation([string]$Prompt) {
     $Host.UI.Write($Prompt + ': ')
     return $Host.UI.ReadLine()
 }
+# File systems that keep ACLs. Anything else cannot protect a signing snapshot.
+function Test-SigningAclVolume([string]$Path) {
+    try { return ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($Path))).DriveFormat -in @('NTFS', 'ReFS') } catch { return $false }
+}
+# True only when the directory's ACL reads back as ours alone: owner is this
+# user, inheritance blocked, and only this user and SYSTEM have access.
+function Test-SigningPrivateDirectory([string]$Path) {
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+        $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $owner) { return $false }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        if (-not $rules.Count) { return $false }
+        foreach ($rule in $rules) { if ($rule.IdentityReference.Value -notin @($owner, 'S-1-5-18')) { return $false } }
+        return $true
+    } catch { return $false }
+}
+function Get-PrivateSigningStageRoot {
+    # Windows known folder, never a project path or environment override.
+    $folder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Klarseal\SignMyApp\stages'
+    if (-not (Test-SigningAclVolume $folder)) { throw 'No private folder can protect the signing copy for this drive. Nothing signed.' }
+    $current = [IO.Path]::GetPathRoot($folder)
+    foreach ($part in $folder.Substring($current.Length).Split('\')) {
+        $current = Join-Path $current $part
+        if ((Test-Path -LiteralPath $current) -and ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Linked private signing folder refused. Nothing signed.'
+        }
+    }
+    return $folder
+}
 function Invoke-ApprovedSigning {
     [CmdletBinding()]
     param([string]$FilePath, [string]$ExpectedSHA256, [string]$ApprovePlan,
@@ -351,6 +385,8 @@ function Invoke-ApprovedSigning {
     $arguments = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/sha1', $cert.Thumbprint)
     if ($MachineStore) { $arguments += '/sm' }
     $stageDir = $null
+    $handoff = $null
+    $handoffCreated = $false
     $lockedSnapshot = $null
     $lockedOriginal = $null
     $stageLease = $null
@@ -358,7 +394,14 @@ function Invoke-ApprovedSigning {
         # A private, same-volume snapshot limits other identities' access. SignTool
         # must write it, so no write-denying handle can span signing. Same-account
         # code can still interfere; compare Authenticode content before committing.
-        $stageRoot = $original.DirectoryName
+        # A volume without ACLs (FAT32, exFAT, or a virtual drive reporting one, such
+        # as Google Drive for desktop) cannot protect that snapshot, so it is made in
+        # the private per-user folder instead and copied back after verification.
+        $privateStage = -not (Test-SigningAclVolume $original.FullName)
+        $stageRoot = if ($privateStage) { Get-PrivateSigningStageRoot } else { $original.DirectoryName }
+        if ($privateStage -and (Test-Path -LiteralPath $stageRoot)) {
+            foreach ($old in @(Get-ChildItem -LiteralPath $stageRoot -Directory -Force -ErrorAction SilentlyContinue)) { Remove-StaleSigningStage $old.FullName $stageRoot }
+        }
         $stageDir = Join-Path $stageRoot ('sign-my-app-approved-' + [guid]::NewGuid().ToString('N'))
         $security = New-Object Security.AccessControl.DirectorySecurity
         $security.SetAccessRuleProtection($true, $false)
@@ -370,6 +413,16 @@ function Invoke-ApprovedSigning {
         }
         # Set the protected ACL at creation, rather than after exposing the directory.
         [IO.Directory]::CreateDirectory($stageDir, $security) | Out-Null
+        # A file-system name is only a hint: read the ACL back. If it did not hold
+        # beside the file, use the private folder; there it must hold.
+        if (-not $privateStage -and -not (Test-SigningPrivateDirectory $stageDir)) {
+            [IO.Directory]::Delete($stageDir, $false)
+            $privateStage = $true
+            $stageRoot = Get-PrivateSigningStageRoot
+            $stageDir = Join-Path $stageRoot ('sign-my-app-approved-' + [guid]::NewGuid().ToString('N'))
+            [IO.Directory]::CreateDirectory($stageDir, $security) | Out-Null
+        }
+        if (-not (Test-SigningPrivateDirectory $stageDir)) { throw 'The private signing folder is not protected. Nothing signed.' }
         $stageLease = [IO.File]::Open((Join-Path $stageDir 'stage.lock'), 'CreateNew', 'ReadWrite', 'None')
         $snapshot = Join-Path $stageDir ('approved' + $original.Extension)
         # Copy bytes through a newly created file so a broad source-file ACL is
@@ -399,22 +452,48 @@ function Invoke-ApprovedSigning {
         $null = Resolve-LocalSigningFile $original.FullName
         $lockedOriginal = [IO.File]::Open($original.FullName, 'Open', 'Read', 'Read')
         if ((Get-SigningHash $original.FullName) -ne $ExpectedSHA256) { throw 'The original file changed while signing. The signed snapshot was discarded. Preview again.' }
+        $replacement = $snapshot
+        if ($privateStage) {
+            # Copy the verified signed bytes beside the file, on its own volume, while
+            # the snapshot is still read-locked. A change after this check can only
+            # break the signature, never put it on other bytes.
+            $handoff = Join-Path $original.DirectoryName ('sign-my-app-signed-' + [guid]::NewGuid().ToString('N') + $original.Extension)
+            $destination = $null
+            try {
+                $destination = [IO.File]::Open($handoff, 'CreateNew', 'Write', 'None')
+                $handoffCreated = $true
+                $null = $lockedSnapshot.Seek(0, 'Begin')
+                $lockedSnapshot.CopyTo($destination)
+            } finally { if ($destination) { $destination.Dispose() } }
+            if ((Get-SigningHash $handoff) -ne $signedHash) { throw 'The signed copy changed on its way back. Original untouched.' }
+            $replacement = $handoff
+        }
         # ReplaceFile requires conflicting access, so release verification handles.
         # The private ACL remains. Same-account tampering with this final handoff
         # is outside the protection model, as is modification of this script.
         $lockedOriginal.Dispose(); $lockedOriginal = $null
         $lockedSnapshot.Dispose(); $lockedSnapshot = $null
         # Same volume, atomic replacement; never copy partial signed bytes over the original.
-        [IO.File]::Replace($snapshot, $original.FullName, [NullString]::Value)
+        [IO.File]::Replace($replacement, $original.FullName, [NullString]::Value)
+        $handoffCreated = $false
+        # What is now in place must be exactly the verified signed bytes. Anything
+        # else (a swap during the handoff) is reported, never called success.
+        if ((Get-SigningHash $original.FullName) -ne $signedHash) {
+            throw 'The signed file changed after it was put in place. Do not release it; check the file and sign it again.'
+        }
         if ($comparison -eq 'content-comparison: not possible') { Write-Host 'content-comparison: not possible; signing used SignTool and Windows verification with the exact publisher.' }
-        [pscustomobject]@{ ContentComparison = $(if ($comparison -eq 'content-comparison: not possible') { 'not possible' } else { 'matched' }) }
+        [pscustomobject]@{ ContentComparison = $(if ($comparison -eq 'content-comparison: not possible') { 'not possible' } else { 'matched' }); SignedSHA256 = $signedHash }
     } finally {
         if ($lockedOriginal) { $lockedOriginal.Dispose() }
         if ($lockedSnapshot) { $lockedSnapshot.Dispose() }
         if ($stageLease) { $stageLease.Dispose() }
+        if ($handoffCreated -and $handoff -and [IO.Path]::GetDirectoryName($handoff) -eq $original.DirectoryName -and
+            [IO.Path]::GetFileName($handoff) -match '^sign-my-app-signed-[a-f0-9]{32}\.(exe|dll|msi)$' -and (Test-Path -LiteralPath $handoff)) {
+            Remove-Item -LiteralPath $handoff -Force
+        }
         if ($stageDir) {
             $cleanup = [IO.Path]::GetFullPath($stageDir)
-            if ([IO.Path]::GetDirectoryName($cleanup) -ne $original.DirectoryName -or
+            if ([IO.Path]::GetDirectoryName($cleanup) -ne [IO.Path]::GetFullPath($stageRoot) -or
                 [IO.Path]::GetFileName($cleanup) -notmatch '^sign-my-app-approved-[a-f0-9]{32}$') { throw 'Unsafe snapshot cleanup path.' }
             if (Test-Path -LiteralPath $cleanup) { Remove-Item -LiteralPath $cleanup -Recurse -Force }
         }

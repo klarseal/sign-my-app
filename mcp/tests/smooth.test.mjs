@@ -55,7 +55,7 @@ test('Always is opt-in; only an exact person answer creates persistent trust', a
   assert.ok(log.every(line => line.time && line.approvalPath));
 });
 
-for (const change of ['thumbprint', 'folder', 'timestamp', 'store']) test(`changed ${change} asks again; outside refuses`, async t => {
+for (const change of ['thumbprint', 'folder', 'timestamp', 'store']) test(`changed ${change} asks again; outside asks and never uses trust`, async t => {
   const f = fixture(t); const first = await f.flow().begin(f.args); await first.finish(answer('Always for this project'));
   let args = { ...f.args };
   if (change === 'thumbprint') args.thumbprint = '2'.repeat(40);
@@ -64,7 +64,33 @@ for (const change of ['thumbprint', 'folder', 'timestamp', 'store']) test(`chang
   if (change === 'folder') { const child = path.join(f.build, 'new-output'); mkdirSync(child); const file = path.join(child, 'app.exe'); writeFileSync(file, 'new'); f.options.roots = [child]; args.files = [file]; }
   const ticket = await f.flow().begin(args); assert.equal(typeof ticket.finish, 'function'); await ticket.finish(answer('Cancel'));
   const outside = path.join(f.root, 'outside.exe'); writeFileSync(outside, 'outside');
-  assert.throws(() => validateArguments('sign_files', { ...args, files: [outside] }, f.options.roots));
+  // One-time signing accepts it; folder-wide tools and recipes stay in the build folder.
+  assert.deepEqual(validateArguments('sign_files', { ...args, files: [outside] }, f.options.roots).files, [outside]);
+  assert.throws(() => validateArguments('get_build_recipe', { ...args, files: [outside] }, f.options.roots), /build folder chosen during setup/);
+  assert.throws(() => validateArguments('find_built_files', { project_folder: f.root }, f.options.roots), /build folder chosen during setup/);
+  const outsideTicket = await f.flow().begin({ ...args, files: [outside] });
+  assert.equal(typeof outsideTicket.finish, 'function', 'an outside file always shows the approval');
+  await outsideTicket.finish(answer('Cancel'));
+});
+
+test('a batch mixing a trusted build file with an outside file asks; Always is refused with a reason; Sign once signs', async t => {
+  const f = fixture(t);
+  await (await f.flow().begin(f.args)).finish(answer('Always for this project'));
+  assert.equal((await f.flow().begin(f.args)).result.failed, false, 'trusted build file signs without a prompt');
+  const outside = path.join(f.root, 'elsewhere', 'Revit.IFC.Export.dll'); mkdirSync(path.dirname(outside)); writeFileSync(outside, 'outside');
+  const mixed = { ...f.args, files: [f.file, outside] }, before = f.signs();
+  const flow = f.flow(), ask = await flow.begin(mixed);
+  assert.equal(typeof ask.finish, 'function', 'saved trust must not cover an outside file');
+  assert.equal(ask.plans.find(p => p.File === outside).TrustFolder, undefined);
+  const always = await ask.finish(answer('Always for this project'));
+  assert.equal(always.failed, true); assert.equal(f.signs(), before);
+  assert.match(always.output.join('\n'), /works only on the build folder chosen during setup.*Choose Sign once/);
+  assert.ok(!readFileSync(path.join(f.state, 'project-trust.json'), 'utf8').includes('elsewhere'));
+  // A refused Always is not a decline: the next request asks again at once.
+  const next = await flow.begin(mixed);
+  assert.equal(typeof next.finish, 'function');
+  const once = await next.finish(answer('Sign once'));
+  assert.equal(once.failed, false); assert.equal(f.signs(), before + 2);
 });
 
 test('forget removes trust and recovery without approval, including during a prompt', async t => {

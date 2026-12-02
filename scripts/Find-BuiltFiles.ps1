@@ -30,6 +30,8 @@ while ($pending.Count) {
                 $null = Resolve-LocalSigningFile $item.FullName
                 $pending.Push($item.FullName)
             }
+        } elseif ($item.Name -like 'sign-my-app-signed-*') {
+            continue # An interrupted signing handoff is never a build candidate.
         } elseif ($item.Extension -in @('.exe', '.dll', '.msi')) {
             $candidates++; $bytes += $item.Length
             if ($candidates -gt 200 -or $item.Length -gt 1GB -or $bytes -gt 8GB) { throw 'Discovery size limit reached. Choose a smaller build output folder.' }

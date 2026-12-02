@@ -76,7 +76,11 @@ test('R3: real server refuses 25 rapid reasks and changed publishers; one outsta
   } }) + '\n');
   const wait = async id => { for (let i = 0; i < 200; i++) { const x = messages.find(x => x.id === id); if (x) return x; await delay(2); } throw Error('missing reply'); };
   send(1); const first = (await wait(1)).result;
-  send(2); assert.ok((await wait(2)).error); assert.equal(f.prompts(), 1);
+  // A second request while one is active is refused with a readable reason and no prompt.
+  send(2); const busy = await wait(2);
+  assert.equal(busy.result?.isError, true, JSON.stringify(busy));
+  assert.match(busy.result.content.map(c => c.text).join('\n'), /Another signing operation is active.*Nothing new was signed/);
+  assert.equal(f.prompts(), 1);
   send(3, { requestState: first.requestState, inputResponses: { signing_approval: { action: 'decline' } } }); await wait(3);
   for (let i = 4; i < 29; i++) {
     send(i, { arguments: { ...f.args, thumbprint: (i % 2 ? '2' : '1').repeat(40) } });

@@ -1,5 +1,5 @@
 import { readFileSync, statSync, realpathSync } from 'node:fs';
-import { allowedPath, display, timestampUrl } from './safety.mjs';
+import { allowedPath, localFile, existing, refusePath, display, timestampUrl } from './safety.mjs';
 
 const string = { type: 'string', minLength: 1, maxLength: 1024 };
 const machine = { type: 'boolean', description: 'Use the LocalMachine certificate store. Default: CurrentUser.' };
@@ -52,15 +52,20 @@ export function validateArguments(name, args, roots) {
     throw new Error('Unknown tool or invalid arguments. Only the listed fields are accepted; credentials are never accepted.');
   }
   const result = { ...args };
-  for (const key of ['project_folder', 'file']) if (key in result) result[key] = allowedPath(result[key], roots);
-  if (result.files) result.files = result.files.map(file => allowedPath(file, roots));
+  // One-file tools accept any local drive file: the person approves each signing
+  // plan. Folder-wide tools and recipes stay inside the setup build folders.
+  const filePath = ['prepare_signing', 'verify_signature', 'sign_files'].includes(name) ? localFile : value => allowedPath(value, roots);
+  if ('project_folder' in result) result.project_folder = allowedPath(result.project_folder, roots);
+  if ('file' in result) result.file = filePath(result.file);
+  if (result.files) result.files = result.files.map(filePath);
   for (const file of result.files ?? (result.file ? [result.file] : [])) {
-    if (!/\.(exe|dll|msi)$/i.test(file) || !statSync(file).isFile() || statSync(file).size > 1024 ** 3) {
-      throw new Error('Choose a built .exe, .dll or .msi file no larger than 1 GiB.');
+    const stat = existing(() => statSync(file));
+    if (!/\.(exe|dll|msi)$/i.test(file) || !stat.isFile() || stat.size > 1024 ** 3) {
+      refusePath('Choose a built .exe, .dll or .msi file no larger than 1 GiB.');
     }
   }
-  if (result.project_folder && !statSync(result.project_folder).isDirectory()) throw new Error('Choose a build output folder.');
-  if (name === 'forget_project_trust' && result.project_folder) result.project_folder = realpathSync.native(result.project_folder);
+  if (result.project_folder && !existing(() => statSync(result.project_folder)).isDirectory()) refusePath('Choose a build output folder.');
+  if (name === 'forget_project_trust' && result.project_folder) result.project_folder = existing(() => realpathSync.native(result.project_folder));
   if (result.timestamp_url) {
     // The PowerShell helper repeats the full public-host allow-rules. Reject credentials before spawning.
     timestampUrl(result.timestamp_url);

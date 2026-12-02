@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 export const desktop = ['approval-window.test.mjs'];
 export const nonDesktop = [
   'desktop-lock.test.mjs', 'window-contract.test.mjs',
-  'last-two-review.test.mjs', 'no-runtime-compilation.test.mjs',
+  'last-two-review.test.mjs', 'local-paths.test.mjs', 'no-runtime-compilation.test.mjs',
   'one-click-review.test.mjs', 'protocol.test.mjs', 'review-findings.test.mjs',
   'runner.test.mjs', 'second-round.test.mjs', 'security-review.test.mjs',
   'session-recovery.test.mjs', 'signing.test.mjs', 'smooth.test.mjs', 'windows.test.mjs',

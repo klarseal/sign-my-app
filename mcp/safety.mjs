@@ -49,13 +49,30 @@ export function recipeValue(value) {
   return value;
 }
 
+// A refusal whose message is fixed text written here. It never contains the
+// supplied path or a filesystem error, so the server may show it as the reason.
+export class PathRefusal extends Error {}
+export const refusePath = message => { throw new PathRefusal(message); };
+export const reasonOf = error => error instanceof PathRefusal ? error.message : undefined;
+export const outsideRootsMessage = 'Always for this project works only on the build folder chosen during setup, and this file is outside it. Choose Sign once, or add the build folder in setup.';
+
 export function localPath(value) {
   if (typeof value !== 'string' || value.length > 1024 || !/^[a-z]:[\\/]/i.test(value) ||
       invisible.test(value) || unsafeCase(value) || /['"\u2018-\u201f`$;&|<>*?]/u.test(value) ||
       value.slice(2).includes(':') || value.split(/[\\/]/).some(p => p === '..' || /[. ]$/.test(p))) {
-    throw new Error('Use a full local drive path without links, traversal, invisible text, ambiguous case folds or shell characters. Rename unsafe files.');
+    refusePath('Use a full local drive path without links, traversal, invisible text, ambiguous case folds or shell characters. Rename unsafe files.');
   }
   return path.win32.normalize(value);
+}
+
+// Filesystem errors carry the path; replace them with fixed text.
+export function existing(action) {
+  try { return action(); } catch (error) {
+    if (error instanceof PathRefusal) throw error;
+    refusePath(['ENOENT', 'ENOTDIR'].includes(error?.code)
+      ? 'File or folder not found. Check the full path, including the drive letter.'
+      : 'File or folder could not be read. Check that it is on a local drive and that you can open it.');
+  }
 }
 
 export function within(file, root) {
@@ -71,27 +88,46 @@ export function noLinks(file) {
   let current = path.win32.parse(file).root;
   for (const part of file.slice(current.length).split('\\').filter(Boolean)) {
     current = path.win32.join(current, part);
-    if (lstatSync(current).isSymbolicLink()) throw new Error('Use local files without links or junctions.');
+    if (existing(() => lstatSync(current)).isSymbolicLink()) refusePath('Use local files without links or junctions.');
   }
 }
 
-export function allowedPath(value, roots) {
+// Any file on a local drive letter (fixed, removable, SUBST or a virtual drive
+// such as Google Drive for desktop) may be previewed, verified or signed once:
+// the person approves each signing plan. Links, traversal, UNC/device paths and
+// drive letters that resolve to a network share stay refused.
+export function localFile(value) {
   const file = localPath(value);
-  if (!roots.some(root => within(file, root))) throw new Error('Path is outside the folders allowed when this server was started.');
-  // Validate every ancestor, including the allowed root. PowerShell repeats this check.
+  // Validate every ancestor. PowerShell repeats this check.
   noLinks(file);
-  // Let the filesystem resolve case, short names and case-sensitive directories.
-  // Never feed these paths to win32.relative (it lowercases internally).
-  const realFile = realpathSync.native(file);
-  if (!roots.some(root => { noLinks(root); return ordinalWithin(realFile, realpathSync.native(root)); })) {
-    throw new Error('Resolved path is outside the folders allowed when this server was started.');
-  }
+  // The resolved name must also be a plain local drive path. This refuses mapped
+  // network drives (they resolve to \\server\share) and 8.3 short names that
+  // hide characters the spelled path would refuse.
+  const realFile = existing(() => realpathSync.native(file));
+  if (!/^[a-z]:\\/i.test(realFile)) refusePath('Use a file on a local drive. Network shares and mapped network drives are not allowed.');
+  localPath(realFile);
+  return file;
+}
+
+// Containment in the build folders chosen at setup, checked on the spelled and
+// the filesystem-resolved path. Never feed these paths to win32.relative (it
+// lowercases internally).
+export function insideRoots(file, roots) {
+  if (!roots.some(root => within(file, root))) return false;
+  const realFile = existing(() => realpathSync.native(file));
+  return roots.some(root => { noLinks(root); return ordinalWithin(realFile, existing(() => realpathSync.native(root))); });
+}
+
+// Folder-wide tools (discovery, recipes, saved trust) stay inside those folders.
+export function allowedPath(value, roots) {
+  const file = localFile(value);
+  if (!insideRoots(file, roots)) refusePath('This works only inside the build folder chosen during setup. Choose a path inside it, or add the build folder in setup.');
   return file;
 }
 
 export function outputFolder(value) {
   const folder = localPath(value), parts = folder.slice(3).split('\\').filter(Boolean);
-  const refuse = () => { throw new Error('Choose the actual build output folder, such as your app\'s dist folder. Please avoid source folders and folders shared by projects.'); };
+  const refuse = () => refusePath('Choose the actual build output folder, such as your app\'s dist folder. Please avoid source folders and folders shared by projects.');
   if (parts.length < 2 || within(homedir(), folder) || /^users$/i.test(parts[0]) && parts.length <= 2 ||
       /^documents and settings$/i.test(parts[0]) && parts.length <= 2) refuse();
   // A source project anywhere below this folder means the scope is too broad.
@@ -113,7 +149,8 @@ export function outputFolder(value) {
   return folder;
 }
 
-export const landingFolderMessage = "Always works on your project's build folder; this folder is one that downloads land in. Choose Sign once, or use your build folder.";
+export const windowsLookupMessage = 'Windows folder lookup unavailable. Choose Sign once, or restart the signing server and try again.';
+export const landingFolderMessage ="Always works on your project's build folder; this folder is one that downloads land in. Choose Sign once, or use your build folder.";
 
 // These paths restrict persistent trust only, never a one-time signing request.
 // Environment paths supplement Windows' actual known folders: redirected and
@@ -133,7 +170,7 @@ export function landingFolders(systemDirectory = 'C:\\Windows\\System32') {
     let known;
     try { known = JSON.parse(result.stdout); } catch { /* Refuse Always when Windows lookup fails. */ }
     if (result.status !== 0 || !Array.isArray(known) || known.length < 8 || known.some(p => typeof p !== 'string' || !p)) {
-      throw new Error('Windows folder lookup unavailable. Choose Sign once, or restart the signing server and try again.');
+      throw new Error(windowsLookupMessage);
     }
     folders.push(...known);
   }

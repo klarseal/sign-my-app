@@ -1,4 +1,4 @@
-import { launchOptions } from './safety.mjs';
+import { launchOptions, insideRoots } from './safety.mjs';
 import { validateArguments } from './tools.mjs';
 import { createSigning, unsafeClient } from './signing.mjs';
 import { userState } from './trust.mjs';
@@ -12,6 +12,8 @@ try {
   const request = JSON.parse(input.trim().replace(/^\uFEFF/u, ''));
   if (request.name !== 'sign_files' || Object.keys(request).some(k => !['name', 'arguments'].includes(k))) throw new Error('Invalid recipe.');
   const args = validateArguments('sign_files', request.arguments, options.roots);
+  // A recipe signs only inside the build folders it was written for.
+  if (!args.files.every(file => insideRoots(file, options.roots))) throw new Error('Recipe file outside its build folder.');
   const state = userState(options);
   const signing = createSigning({ helper: runHelper, options, trust: state, audit: state.audit });
   const ticket = await signing.begin(args);

@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.1.1
+
+- Signing works again without administrator rights. In v1.1.0 the private settings
+  folder could fail to open in a normal Windows session, and signing then stopped
+  with "Request could not complete".
+- Sign once now works on any file on a local drive, including Google Drive for
+  desktop, even before a build folder is set up. Always for this project still
+  covers only your build folder.
+- Links, `..`, network shares and other unsafe paths are still refused, and the
+  reply now says why.
+
 ## v1.1.0
 
 - Sign in the conversation. A local MCP server finds your built files, asks you in

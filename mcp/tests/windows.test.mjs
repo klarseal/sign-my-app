@@ -138,18 +138,54 @@ winTest('Run, confirmations and credential attempts cannot change file bytes', a
   assert.equal(fileHash(file), before);
 });
 
-winTest('path escape, prefix collision, traversal, UNC, devices, ADS and directory junction are refused', async () => {
+winTest('one-time preview accepts a plain local file outside the build folder; traversal, UNC, devices, ADS and junctions are refused', async () => {
   const outside = path.join(root, 'build-neighbor'); mkdirSync(outside);
   const foreign = path.join(outside, 'foreign.exe'); cpSync(path.join(build, 'First app.exe'), foreign);
   const link = path.join(build, 'junction'); symlinkSync(outside, link, 'junction');
   try {
-    for (const file of [foreign, path.join(link, 'foreign.exe'), build + '\\..\\build-neighbor\\foreign.exe', '\\\\nonexistent.invalid\\share\\app.exe', '\\\\?\\C:\\app.exe', path.join(build, 'First app.exe') + ':stream']) {
-      assert.equal((await client.call('prepare_signing', { files: [file], thumbprint: identity.Thumbprint })).result.isError, true);
+    const plain = await client.call('prepare_signing', { files: [foreign], thumbprint: identity.Thumbprint });
+    assert.equal(plain.result.isError, false, textOf(plain));
+    assert.ok(textOf(plain).includes(fileHash(foreign)));
+    // sign_files is not called on this client: its refusals would write to the real audit log.
+    for (const file of [path.join(link, 'foreign.exe'), build + '\\..\\build-neighbor\\foreign.exe', '\\\\nonexistent.invalid\\share\\app.exe', '\\\\?\\C:\\app.exe', path.join(build, 'First app.exe') + ':stream']) {
+      for (const [name, args] of [['prepare_signing', { files: [file], thumbprint: identity.Thumbprint }], ['verify_signature', { file }]]) {
+        const response = await client.call(name, args);
+        assert.equal(response.result.isError, true, `${name} ${file}`);
+        assert.ok(!textOf(response).includes('foreign'), 'refusals never echo the supplied path');
+      }
     }
+    assert.match(textOf(await client.call('prepare_signing', { files: [path.join(link, 'foreign.exe')], thumbprint: identity.Thumbprint })), /without links or junctions/);
+    // Folder-wide discovery stays inside the setup build folder.
+    assert.match(textOf(await client.call('find_built_files', { project_folder: outside })), /only inside the build folder chosen during setup/);
     const discovery = await client.call('find_built_files', { project_folder: build });
     assert.equal(discovery.result.isError, false);
     assert.ok(!textOf(discovery).includes('foreign.exe'));
   } finally { rmSync(link); }
+});
+
+// The shapes of the paths refused on 2026-12-02: another folder tree with
+// spaces, dotted DLL names, a dot-folder inside a repository and a folder in
+// the user profile. None is inside the setup build folder.
+const founderShapes = () => [
+  path.join(root, 'G-drive', 'My Drive', 'Signing', 'Revit 2025 IFC Paint', 'Revit.IFC.Export.dll'),
+  path.join(root, 'C-root', 'Signing', 'Revit2025IFCPaint', 'Revit.IFC.Export.dll'),
+  path.join(root, 'profile', 'Signing', 'RevitIFCPaint', 'Revit.IFC.Export.dll'),
+  path.join(root, 'repo', '.signing-tmp', 'Revit.IFC.Export.dll'),
+  path.join(root, 'repo', '.signing-tmp', 'RevitIFCExport.dll'),
+];
+
+winTest('founder path shapes outside the build folder preview and verify; a missing file gives a fixed reason', async () => {
+  for (const file of founderShapes()) {
+    mkdirSync(path.dirname(file), { recursive: true }); cpSync(path.join(build, 'First app.exe'), file);
+    const preview = await client.call('prepare_signing', { files: [file], thumbprint: identity.Thumbprint });
+    assert.equal(preview.result.isError, false, `${file}\n${textOf(preview)}`);
+    assert.ok(textOf(preview).includes(fileHash(file)));
+    assert.match(textOf(await client.call('verify_signature', { file })), /Authenticode status: NotSigned/, file);
+  }
+  const missing = await client.call('prepare_signing', { files: [path.join(root, 'nowhere', 'Revit.IFC.Export.dll')], thumbprint: identity.Thumbprint });
+  assert.equal(missing.result.isError, true);
+  assert.match(textOf(missing), /File or folder not found\. Check the full path/);
+  assert.ok(!textOf(missing).includes('nowhere'));
 });
 
 winTest('hostile filenames and timestamp credentials are refused without echo', async () => {
@@ -214,8 +250,9 @@ winTest('helper cancellation kills the fixed PowerShell operation and exposes no
   await assert.rejects(work, /cancelled|limit/);
 });
 
-winTest('MCP end-to-end disposable signing, changed bytes and replay (offline fixture only)', async t => {
-  const offline = path.join(root, 'offline');
+// A disposable installation with a private state folder and no timestamp step.
+function offlineInstall(t, name) {
+  const offline = path.join(root, name);
   cpSync(install, offline, { recursive: true });
   const safetyPath = path.join(offline, 'scripts', 'Signing-Safety.ps1');
   // ONLY this disposable installation removes network timestamp arguments/DNS.
@@ -225,14 +262,87 @@ winTest('MCP end-to-end disposable signing, changed bytes and replay (offline fi
   safety = safety.replace("$arguments = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/sha1', $cert.Thumbprint)", "$arguments = @('sign', '/fd', 'SHA256', '/sha1', $cert.Thumbprint)")
     .replace('Assert-SigningTimestamp $TimestampUrl -ResolveHost', 'Assert-SigningTimestamp $TimestampUrl');
   writeFileSync(safetyPath, safety);
-  const privateState = path.join(root, 'offline-state'); mkdirSync(privateState);
+  const privateState = path.join(root, `${name}-state`); mkdirSync(privateState);
   const trustPath = path.join(offline, 'mcp', 'trust.mjs');
   writeFileSync(trustPath, readFileSync(trustPath, 'utf8').replace('let state;', `return fileState(${JSON.stringify(privateState)}); let state;`));
   const offlineClient = new Client({ server: path.join(offline, 'mcp', 'server.mjs'), args: ['--allow-root', build] });
   t.after(() => offlineClient.close());
+  return { safetyPath, privateState, offlineClient };
+}
+const formMetadata = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } } };
+const offlineSigned = async (safetyPath, file) => (await exec(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `
+    . '${safetyPath.replaceAll("'", "''")}'
+    $file = '${file.replaceAll("'", "''")}'
+    $lock = [IO.File]::Open($file, 'Open', 'Read', 'Read')
+    try { $null = Get-SigningSnapshotDigest $file $lock '${identity.Thumbprint}' } finally { $lock.Dispose() }
+    $signature = Get-AuthenticodeSignature -LiteralPath $file
+    if ($signature.SignerCertificate.Thumbprint -ne '${identity.Thumbprint}' -or $signature.TimeStamperCertificate) { throw 'Unexpected test signature.' }
+    'OFFLINE SIGNING PASSED: exact disposable publisher and cryptographic integrity; no timestamp or public trust.'
+  `], { windowsHide: true })).stdout;
+
+winTest('sign once works on founder path shapes outside the build folder; Always is refused there with a reason (offline fixture only)', async t => {
+  const { safetyPath, privateState, offlineClient } = offlineInstall(t, 'offline-outside');
+  const sign = (args, extra) => offlineClient.request('tools/call', { name: 'sign_files', arguments: args, _meta: formMetadata, ...extra }, false);
+  const answer = decision => ({ signing_approval: { action: 'accept', content: { decision } } });
+  for (const file of founderShapes()) {
+    mkdirSync(path.dirname(file), { recursive: true }); cpSync(path.join(build, 'First app.exe'), file);
+    const unsigned = fileHash(file), args = { files: [file], thumbprint: identity.Thumbprint };
+    // Always needs the setup build folder: refused with its reason, file untouched.
+    const ask = await sign(args);
+    assert.equal(ask.result.resultType, 'input_required', JSON.stringify(ask));
+    const always = await sign(args, { requestState: ask.result.requestState, inputResponses: answer('Always for this project') });
+    assert.equal(always.result.isError, true); assert.equal(fileHash(file), unsigned);
+    assert.match(textOf(always), /works only on the build folder chosen during setup.*Choose Sign once/);
+    // A refused Always counts as no answer, so the decline pause does not apply. Sign once signs.
+    const again = await sign(args);
+    assert.equal(again.result.resultType, 'input_required', JSON.stringify(again));
+    const once = await sign(args, { requestState: again.result.requestState, inputResponses: answer('Sign once') });
+    // Production verification rejects the untrusted, untimestamped test signature
+    // after the real snapshot signing and integrity checks succeeded.
+    assert.equal(once.result.isError, true); assert.notEqual(fileHash(file), unsigned, `${file}\n${textOf(once)}`);
+    assert.match(await offlineSigned(safetyPath, file), /OFFLINE SIGNING PASSED/);
+  }
+  // No trust was saved for any outside file.
+  assert.ok(!existsSync(path.join(privateState, 'project-trust.json')) ||
+    !readFileSync(path.join(privateState, 'project-trust.json'), 'utf8').includes('Signing'));
+  // A missing file returns a fixed reason, not "Request could not complete".
+  const missing = await sign({ files: [path.join(root, 'nowhere', 'Revit.IFC.Export.dll')], thumbprint: identity.Thumbprint });
+  assert.equal(missing.result.isError, true, JSON.stringify(missing));
+  assert.match(textOf(missing), /File or folder not found\. Check the full path.*Nothing was signed\./);
+  assert.ok(!JSON.stringify(missing).includes('nowhere'));
+});
+
+winTest('a volume without ACLs signs through the private stage and swaps the verified copy back (offline fixture only)', async t => {
+  const { safetyPath, offlineClient } = offlineInstall(t, 'offline-noacl');
+  const privateRoot = path.join(root, 'private-local-appdata');
+  // ONLY this disposable copy pretends the file's volume keeps no ACLs (FAT32,
+  // exFAT, Google Drive for desktop) and uses a temporary private folder.
+  let safety = readFileSync(safetyPath, 'utf8');
+  for (const [from, to] of [['$privateStage = -not (Test-SigningAclVolume $original.FullName)', '$privateStage = $true'],
+    ["Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Klarseal\\SignMyApp\\stages'", `Join-Path '${privateRoot}' 'Klarseal\\SignMyApp\\stages'`]]) {
+    assert.ok(safety.includes(from), from); safety = safety.replace(from, to);
+  }
+  writeFileSync(safetyPath, safety);
+  const file = founderShapes()[0]; mkdirSync(path.dirname(file), { recursive: true }); cpSync(path.join(build, 'First app.exe'), file);
+  const unsigned = fileHash(file), args = { files: [file], thumbprint: identity.Thumbprint };
+  const sign = extra => offlineClient.request('tools/call', { name: 'sign_files', arguments: args, _meta: formMetadata, ...extra }, false);
+  const ask = await sign(); assert.equal(ask.result.resultType, 'input_required', JSON.stringify(ask));
+  const once = await sign({ requestState: ask.result.requestState, inputResponses: { signing_approval: { action: 'accept', content: { decision: 'Sign once' } } } });
+  assert.notEqual(fileHash(file), unsigned, textOf(once));
+  assert.match(await offlineSigned(safetyPath, file), /OFFLINE SIGNING PASSED/);
+  // Nothing left beside the file; the private stage was used and cleaned.
+  const { readdirSync } = await import('node:fs');
+  assert.deepEqual(readdirSync(path.dirname(file)), [path.basename(file)]);
+  const stages = path.join(privateRoot, 'Klarseal', 'SignMyApp', 'stages');
+  assert.ok(existsSync(stages), 'the private stage folder was used');
+  assert.deepEqual(readdirSync(stages), []);
+});
+
+winTest('MCP end-to-end disposable signing, changed bytes and replay (offline fixture only)', async t => {
+  const { safetyPath, privateState, offlineClient } = offlineInstall(t, 'offline');
   const file = path.join(build, '签名 æø.exe'); cpSync(path.join(build, 'First app.exe'), file);
   const args = { files: [file], thumbprint: identity.Thumbprint };
-  const metadata = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } } };
+  const metadata = formMetadata;
   const call = extra => offlineClient.request('tools/call', { name: 'sign_files', arguments: args, _meta: metadata, ...extra }, false);
   const first = await call();
   assert.equal(first.result.resultType, 'input_required', JSON.stringify(first));
@@ -248,16 +358,7 @@ winTest('MCP end-to-end disposable signing, changed bytes and replay (offline fi
   // Production verification correctly rejects an untrusted, untimestamped test
   // signature, after the real snapshot signing and integrity checks succeeded.
   assert.equal(signed.result.isError, true); assert.notEqual(fileHash(file), unsignedHash, textOf(signed));
-  const checked = await exec(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `
-    . '${safetyPath.replaceAll("'", "''")}'
-    $file = '${file.replaceAll("'", "''")}'
-    $lock = [IO.File]::Open($file, 'Open', 'Read', 'Read')
-    try { $null = Get-SigningSnapshotDigest $file $lock '${identity.Thumbprint}' } finally { $lock.Dispose() }
-    $signature = Get-AuthenticodeSignature -LiteralPath $file
-    if ($signature.SignerCertificate.Thumbprint -ne '${identity.Thumbprint}' -or $signature.TimeStamperCertificate) { throw 'Unexpected test signature.' }
-    'OFFLINE SIGNING PASSED: exact disposable publisher and cryptographic integrity; no timestamp or public trust.'
-  `], { windowsHide: true });
-  assert.match(checked.stdout, /OFFLINE SIGNING PASSED/);
+  assert.match(await offlineSigned(safetyPath, file), /OFFLINE SIGNING PASSED/);
   const replay = await call({ requestState: second.result.requestState, inputResponses: { signing_approval: { action: 'accept', content: { decision: 'Sign once' } } } });
   assert.equal(replay.error.code, -32602);
   const log = readFileSync(path.join(privateState, 'signing-audit.jsonl'), 'utf8');

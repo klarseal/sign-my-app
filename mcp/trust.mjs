@@ -3,7 +3,15 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { allowedPath, noLinks, within, outputFolder } from './safety.mjs';
+import { allowedPath, insideRoots, noLinks, within, outputFolder } from './safety.mjs';
+
+// Saved trust and "Always for this project" need every file of the batch inside
+// a setup build folder. One outside file means no scopes at all, so a batch can
+// never mix a trusted file with an arbitrary one and sign without a prompt.
+export function trustScopesFor(plans, args, roots = []) {
+  if (!roots.length || !plans.every(p => insideRoots(p.File, roots))) return { scopes: [], outside: true };
+  return { scopes: scopesFor(plans, args, roots), outside: false };
+}
 
 export function scopesFor(plans, args, roots) {
   return [...new Set(plans.map(p => {
@@ -65,8 +73,11 @@ export function userState(options) {
         env: { SystemRoot: windows, WINDIR: windows, PATH: system, PSModulePath: path.win32.join(system, 'WindowsPowerShell/v1.0/Modules') } });
     const directory = result.stdout?.trim();
     if (result.status !== 0 || !directory || !path.win32.isAbsolute(directory) ||
-      options.roots.some(root => within(directory, root) || within(root, directory))) throw new Error('Private per-user signing state unavailable or overlaps output.');
+      options.roots.some(root => within(directory, root) || within(root, directory))) {
+      throw Object.assign(new Error('Private per-user signing state unavailable or overlaps output.'), { stateUnavailable: true });
+    }
     state = fileState(directory); return state;
   };
-  return Object.fromEntries(['has', 'remember', 'paused', 'pause', 'resume', 'forget', 'audit'].map(method => [method, (...args) => get()[method](...args)]));
+  return { ready: () => { get(); },
+    ...Object.fromEntries(['has', 'remember', 'paused', 'pause', 'resume', 'forget', 'audit'].map(method => [method, (...args) => get()[method](...args)])) };
 }

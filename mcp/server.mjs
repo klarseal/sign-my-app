@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { launchOptions } from './safety.mjs';
+import { launchOptions, reasonOf } from './safety.mjs';
 import { runHelper } from './runner.mjs';
 import { randomUUID } from 'node:crypto';
 import { createSigning, approvalForm, unsafeClient, APPROVAL_MS } from './signing.mjs';
@@ -16,6 +16,17 @@ const capabilities = { tools: {}, logging: {} };
 const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const own = (x, key) => Object.hasOwn(x, key);
 const rpcError = (code, message, data) => ({ code, message, ...(data ? { data } : {}) });
+export const stateUnavailableMessage = 'Sign my app could not open its private settings folder (%LOCALAPPDATA%\\Klarseal\\SignMyApp), so it cannot keep the signing record it needs. Nothing was signed. Restart the signing server; if this repeats, check that the folder is yours and not a link.';
+export function signingStartFailure(error, started = false) {
+  // Private state is opened once, before the first approval record, so nothing
+  // has been signed when it is unavailable.
+  if (error?.stateUnavailable) return stateUnavailableMessage;
+  // Thrown by begin before any helper starts.
+  if (error?.message === 'Another signing operation is active.') return 'Another signing operation is active. Wait for it to finish, then ask again. Nothing new was signed.';
+  // Once a helper may have signed, never let a path reason hide that warning.
+  if (started) return 'Signing could not complete. Inspect the files before retrying: a signature may exist without a timestamp. No release approval.';
+  return reasonOf(error) ?? 'Signing could not start. Nothing was signed. Ask to try again when ready.';
+}
 
 export function startServer({ input = process.stdin, output = process.stdout, options, helper = runHelper, audit, trust, environment = process.env, now = Date.now, elapsedNow }) {
   let legacyVersion, initialized = false, buffer = Buffer.alloc(0), discard = false, closed = false;
@@ -117,26 +128,45 @@ export function startServer({ input = process.stdin, output = process.stdout, op
           if (!tools.some(tool => tool.name === params.name)) throw rpcError(-32602, 'Unknown tool.');
           let args;
           try { args = validateArguments(params.name, params.arguments ?? {}, options.roots); }
-          catch {
-            if (params.name === 'sign_files') signing.refuse({ files: [], thumbprint: 'unavailable' });
-            result = { content: [{ type: 'text', text: 'Invalid arguments. Use only the listed fields and allowed full local paths. Rename unsafe files; links and traversal are refused. No approval bypass or credentials are accepted.' }], isError: true }; break;
+          catch (error) {
+            // A refusal must stay readable even when the audit log cannot be written:
+            // nothing is signed on this path. Approvals still require the log.
+            if (params.name === 'sign_files') { try { signing.refuse({ files: [], thumbprint: 'unavailable' }); } catch { /* reason below */ } }
+            const reason = reasonOf(error);
+            result = { content: [{ type: 'text', text: reason
+              ? `${reason} Nothing was signed.`
+              : 'Invalid arguments. Use only the listed fields and full local drive paths. Rename unsafe files; links, traversal and network shares are refused. No approval bypass or credentials are accepted.' }], isError: true }; break;
           }
           if (params.name === 'sign_files') {
             send({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'warning', logger: identity.name, data: networkNotice } });
+            // Refusals never sign, so a failed audit write must not hide their reason.
+            const refuseQuietly = (...values) => { try { signing.refuse(...values); } catch { /* reason returned below */ } };
+            // Fixed text only; internal errors can carry paths or Windows details.
+            const settle = async (promise, started) => {
+              try { return helperResult('sign_files', await promise); }
+              catch (error) { if (Number.isInteger(error?.code)) throw error; return { content: [{ type: 'text', text: signingStartFailure(error, started) }], isError: true }; }
+            };
             if (unsafeClient(environment, meta ?? {})) {
-              signing.refuse(args, 'detectable automatic or bypass mode');
+              refuseQuietly(args, 'detectable automatic or bypass mode');
               result = helperResult('sign_files', { failed: true, output: ['Automatic or bypass mode detected. Start an interactive session with human approval enabled. Only you can approve.'] }); break;
             }
             if (own(params, 'requestState') || own(params, 'inputResponses')) {
               const entry = continuations.get(params.requestState);
-              if (!entry || entry.key !== JSON.stringify(args)) { signing.refuse(args, 'unknown, changed or repeated approval'); throw rpcError(-32602, 'Approval is unknown, changed, expired or consumed.'); }
+              if (!entry || entry.key !== JSON.stringify(args)) { refuseQuietly(args, 'unknown, changed or repeated approval'); throw rpcError(-32602, 'Approval is unknown, changed, expired or consumed.'); }
               continuations.delete(params.requestState);
               controller.signal.addEventListener('abort', () => entry.controller.abort(), { once: true });
               const values = params.inputResponses;
               let reply = object(values) && Object.keys(values).length === 1 ? values.signing_approval : undefined;
-              result = helperResult('sign_files', await entry.ticket.finish(reply)); break;
+              result = await settle(entry.ticket.finish(reply), true); break;
             }
-            const ticket = await signing.begin(args, controller.signal);
+            let ticket;
+            try { ticket = await signing.begin(args, controller.signal); }
+            catch (error) {
+              if (Number.isInteger(error?.code)) throw error;
+              // Saved trust and session recovery can sign inside begin, so only the
+              // checks that run before any helper may say nothing was signed.
+              result = { content: [{ type: 'text', text: signingStartFailure(error, true) }], isError: true }; break;
+            }
             if (ticket.result) { result = helperResult('sign_files', ticket.result); break; }
             const caps = modern ? meta['io.modelcontextprotocol/clientCapabilities'] : clientCapabilities;
             const supportsForm = object(caps.elicitation) && (own(caps.elicitation, 'form') || Object.keys(caps.elicitation).length === 0);
@@ -147,7 +177,7 @@ export function startServer({ input = process.stdin, output = process.stdout, op
               result = { resultType: 'input_required', requestState: token, inputRequests: { signing_approval: { method: 'elicitation/create', params: approvalForm(ticket.plans) } } };
             } else {
               const reply = supportsForm ? await elicit(approvalForm(ticket.plans), controller.signal) : { window: true };
-              result = helperResult('sign_files', await ticket.finish(reply));
+              result = await settle(ticket.finish(reply), true);
             }
             break;
           }

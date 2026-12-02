@@ -64,15 +64,15 @@ test('Always canonicalises both sides, including existing ancestors of missing f
   ]) assert.throws(() => projectTrustFolder(scope, [base]), error => error.message === friendly, scope);
 });
 
-test('last two: every remote install source in README and agent guide pins v1.1.0', () => {
+test('last two: every remote install source in README and agent guide pins v1.1.1', () => {
   const release = readFileSync(new URL('../../VERSION', import.meta.url), 'utf8').trim();
-  assert.equal(release, 'v1.1.0');
+  assert.equal(release, 'v1.1.1');
   for (const relative of ['../../README.md', '../INSTALL-FOR-AGENTS.md']) {
     const text = readFileSync(new URL(relative, import.meta.url), 'utf8');
     const lines = text.split(/\r?\n/).filter(line => /(?:--marketplace |marketplace add )klarseal\/sign-my-app/.test(line));
     assert.ok(lines.length, relative);
     for (const line of lines) {
-      assert.match(line, /klarseal\/sign-my-app(?:#v1\.1\.0|@v1\.1\.0| --ref v1\.1\.0)(?=[`\s.]|$)/, `${relative}: ${line}`);
+      assert.match(line, /klarseal\/sign-my-app(?:#v1\.1\.1|@v1\.1\.1| --ref v1\.1\.1)(?=[`\s.]|$)/, `${relative}: ${line}`);
     }
     const prompts = text.split(/\r?\n/).filter(line => /Install the Klarseal MCP(?: v[0-9.]+)? from/.test(line));
     assert.ok(prompts.length, `Missing versioned install prompt: ${relative}`);

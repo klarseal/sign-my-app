@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { display, timestampUrl, landingFolders as windowsLandingFolders, projectTrustFolder } from './safety.mjs';
-import { scopesFor } from './trust.mjs';
+import { display, timestampUrl, landingFolders as windowsLandingFolders, projectTrustFolder, outsideRootsMessage, landingFolderMessage, windowsLookupMessage } from './safety.mjs';
+import { scopesFor, trustScopesFor } from './trust.mjs';
 
 export const APPROVAL_MS = 300000;
 export const AUTO_DECLINE_MS = 1500;
@@ -67,6 +67,9 @@ export function createSigning({ helper, options, audit, trust, now = Date.now, e
         : 'No matching project trust records were removed. Saved trust is unchanged.'] };
     },
     async begin(args, signal) {
+      // Open the private state (audit log, trust) before starting any helper, so
+      // an unavailable folder fails at once with its own reason, not mid-approval.
+      trust?.ready?.();
       const reason = now() < blockedUntil ? 'Stop signing requests and ask the person in words. The person declined or cancelled signing. Do not retry automatically.' : undefined;
       if (reason) { record(args, [], 'none', reason); throw Object.assign(new Error(reason), { code: -32000 }); }
       if (busy) { record(args, [], 'none', 'another signing operation is active'); throw new Error('Another signing operation is active.'); }
@@ -96,13 +99,22 @@ export function createSigning({ helper, options, audit, trust, now = Date.now, e
             async approval(value) {
               if (plans || !Array.isArray(value) || value.length !== args.files.length || value.some((p, i) => p.File !== args.files[i] || !/^[A-F0-9]{64}$/i.test(p.SHA256) || p.Thumbprint.toUpperCase() !== args.thumbprint.toUpperCase() || (p.MachineStore === true) !== (args.machine_store === true) || p.TimestampUrl !== (args.timestamp_url ?? 'http://time.certum.pl'))) throw new Error('Invalid plan.');
               plans = value; expires = now() + timeout; approvalPath = 'elicitation';
-              scopes = options?.roots ? scopesFor(plans, args, options.roots) : [];
-              for (const p of plans) p.TrustFolder = options?.roots ? scopesFor([p], args, options.roots)[0]?.folder : undefined;
+              // Files outside the setup build folders can be signed once, never
+              // through saved trust or Always (see trustScopesFor).
+              const trustScopes = trustScopesFor(plans, args, options?.roots);
+              scopes = trustScopes.scopes;
+              if (trustScopes.outside) trustIssue = new Error(outsideRootsMessage);
+              for (const p of plans) p.TrustFolder = scopes.length ? scopesFor([p], args, options.roots)[0]?.folder : undefined;
               if (scopes.length) {
                 try {
                   const folders = landingFolders(options?.systemDirectory);
                   for (const scope of scopes) projectTrustFolder(scope.folder, folders);
-                } catch (error) { trustIssue = error; }
+                } catch (error) {
+                  // The message is shown to the person: keep only our fixed texts,
+                  // never a filesystem error that could carry a path.
+                  trustIssue = [landingFolderMessage, windowsLookupMessage].includes(error?.message) ? error
+                    : new Error('Always for this project could not check this build folder. Choose Sign once.');
+                }
               }
               recoveryKey = recoveryIdentity(plans, scopes);
               const savedTrust = !trustIssue && trust?.has(scopes);
@@ -191,7 +203,7 @@ export function createSigning({ helper, options, audit, trust, now = Date.now, e
           if (result.sessionRequired && approved) {
             const pending = plans.filter(p => !logged.has(p.File));
             const pendingArgs = { ...args, files: pending.map(p => p.File) };
-            const pendingScopes = scopesFor(pending, pendingArgs, options.roots);
+            const pendingScopes = trustScopesFor(pending, pendingArgs, options?.roots).scopes;
             const key = recoveryIdentity(pending, pendingScopes);
             recovery = { key, expires: recovery?.key === key ? recovery.expires : now() + 600000 };
             if (trust?.has(scopes)) {

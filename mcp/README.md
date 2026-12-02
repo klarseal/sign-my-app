@@ -94,7 +94,8 @@ The clone plus client `mcp add` route remains the fallback.
 your name without asking, while your certificate session is open. Choose it for
 projects you trust. It is not the default. Trust is scoped to the exact canonical
 output folder, certificate thumbprint, CurrentUser/LocalMachine store and timestamp
-service. Different settings ask again; files outside allowed folders refuse.
+service. Different settings ask again. Files outside the build folder can be
+signed with **Sign once** only; Always and saved trust never cover them.
 
 To undo it, say **"Forget signing trust for this project"** (the assistant calls
 `forget_project_trust`), or delete `%LOCALAPPDATA%\Klarseal\SignMyApp\project-trust.json`
@@ -148,9 +149,14 @@ argument API. Do not save this server to a user-level client configuration for a
 test. Do not enable bypass mode or automatic approval. Client support varies:
 see the [real-client test record](tests/client-results.md).
 
-`--allow-root` limits files to up to eight full local build folders. Whole drives,
-links, traversal, UNC/device paths and unsafe/invisible characters are refused.
-International paths and ordinary spaces work. With no root, file tools refuse.
+`--allow-root` names up to eight full local build folders. They scope **Always
+for this project**, saved trust, `find_built_files` and `get_build_recipe`; whole
+drives and profile or source folders are refused as roots. `prepare_signing`,
+`verify_signature` and `sign_files` (with Sign once) accept any file on a local
+drive letter, including a virtual drive such as Google Drive for desktop, even
+with no root. Links, traversal, UNC/device paths, mapped network drives and
+unsafe/invisible characters are refused everywhere. International paths, dotted
+names and ordinary spaces work. A refusal states its reason in fixed text.
 `--windows-drive D:` selects another Windows drive. The server does not provide
 an approval-bypass flag, config setting or environment variable.
 

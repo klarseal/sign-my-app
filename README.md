@@ -12,7 +12,7 @@ it, then tell your coding agent: **"sign my app"**.
 
 Tell Claude Code or Codex:
 
-> **Install the Klarseal MCP v1.1.0 from github.com/klarseal/sign-my-app.**
+> **Install the Klarseal MCP v1.1.1 from github.com/klarseal/sign-my-app.**
 
 Your agent follows [the install guide](mcp/INSTALL-FOR-AGENTS.md). It checks
 Windows, Git and Node 20+, installs the plugin outside your app project, and asks
@@ -25,20 +25,21 @@ Prefer to type the commands yourself?
 **Claude Code**
 
 ```text
-claude plugin marketplace add klarseal/sign-my-app#v1.1.0
+claude plugin marketplace add klarseal/sign-my-app#v1.1.1
 claude plugin install sign-my-app@klarseal
 ```
 
 **Codex**
 
 ```text
-codex plugin marketplace add klarseal/sign-my-app --ref v1.1.0
+codex plugin marketplace add klarseal/sign-my-app --ref v1.1.1
 codex plugin add sign-my-app@klarseal
 ```
 
-`#v1.1.0` and `--ref v1.1.0` pin the release. A fresh plugin signs nothing until
-you choose your build output folder; ask your agent to finish setup with the
-install guide. No npm install, account, hooks or permission-mode changes.
+`#v1.1.1` and `--ref v1.1.1` pin the release. A fresh plugin can already sign a
+file once after you approve it; choose your build output folder (ask your agent
+to finish setup with the install guide) to use Always for this project. No npm
+install, account, hooks or permission-mode changes.
 
 ## What it looks like
 

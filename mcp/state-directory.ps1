@@ -17,6 +17,9 @@ foreach ($identity in @($sid, (New-Object Security.Principal.SecurityIdentifier(
     $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
 }
 $null = [IO.Directory]::CreateDirectory($folder, $acl)
-Set-Acl -LiteralPath $folder -AclObject $acl
+# Write only the owner and DACL. Set-Acl also writes the SACL, which needs
+# SeSecurityPrivilege that an ordinary (non-elevated) session lacks. The object
+# is fresh on every run, so an existing folder's DACL is re-tightened.
+[IO.Directory]::SetAccessControl($folder, $acl)
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 [Console]::WriteLine($folder)

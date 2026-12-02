@@ -1,19 +1,19 @@
 # Install Klarseal for Claude Code or Codex
 
-When asked **"Install the Klarseal MCP v1.1.0 from github.com/klarseal/sign-my-app."**
-(or the same request without a version, which means this release, `v1.1.0`),
+When asked **"Install the Klarseal MCP v1.1.1 from github.com/klarseal/sign-my-app."**
+(or the same request without a version, which means this release, `v1.1.1`),
 install the skill and MCP together as one plugin. Do not expect an absent skill to
 discover itself. Read this file from the repository first. No package registry or
 npm install is needed.
 
 1. Check Windows, `git --version`, and `node --version` (20+). If unavailable,
    explain the missing prerequisite; do not download and run an installer.
-2. Resolve the user's home/skills folder. Clone tag `v1.1.0` outside the app
+2. Resolve the user's home/skills folder. Clone tag `v1.1.1` outside the app
    project: Claude uses `.claude\skills\sign-my-app`; Codex uses
    `.agents\skills\sign-my-app`. Honour `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in
    isolated tests (use their `skills\sign-my-app` child). **If the destination
    exists, stop and ask; never replace it.** Run:
-   `git -c advice.detachedHead=false clone --branch 'v1.1.0' --depth 1 https://github.com/klarseal/sign-my-app <destination>`.
+   `git -c advice.detachedHead=false clone --branch 'v1.1.1' --depth 1 https://github.com/klarseal/sign-my-app <destination>`.
    Check clone success. Resolve `<destination>\.git`, verify it is inside that
    exact new destination, then remove only that `.git` directory with PowerShell
    `Remove-Item -LiteralPath ... -Recurse -Force`.
@@ -26,8 +26,8 @@ npm install is needed.
 4. Prefer the bundled plugin. Write the confirmed absolute folder as a JSON array
    into the installed clone's `mcp/output-roots.json` (UTF-8, no BOM). This is path
    restriction configuration, never signing trust. The bundled MCP starts with
-   the equivalent `--allow-root <folder>` restriction and refuses file tools until
-   configured. Register only the `v1.1.0` clone from step 2 through the client's
+   the equivalent `--allow-root <folder>`. Until configured, Sign once still works
+   on any local file; Always, discovery and recipes need the folder. Register only the `v1.1.1` clone from step 2 through the client's
    command. The install/add command takes its release from that local marketplace,
    rather than accepting a separate release-ref argument:
 
@@ -63,7 +63,7 @@ our form separately approves its computed plan. Certificate login stays private.
 Manual plugin installs without a local clone (the person still chooses an output
 folder afterwards, as below):
 
-- Claude Code: `claude plugin marketplace add klarseal/sign-my-app#v1.1.0`,
+- Claude Code: `claude plugin marketplace add klarseal/sign-my-app#v1.1.1`,
   then `claude plugin install sign-my-app@klarseal`. If that client cannot pin
   a marketplace ref, use the tag-pinned local clone in step 2 and register that
   local marketplace through `claude plugin marketplace add <destination>`.
@@ -71,7 +71,7 @@ folder afterwards, as below):
   marketplace must not silently stand in for the pinned source. A tag can be
   moved by its publisher; this pins a release ref, not an immutable commit.
   Run `/reload-plugins` in an interactive terminal. No restart is normally needed.
-- Codex CLI: `codex plugin marketplace add klarseal/sign-my-app --ref v1.1.0`,
+- Codex CLI: `codex plugin marketplace add klarseal/sign-my-app --ref v1.1.1`,
   then `codex plugin add sign-my-app@klarseal`. Start a new session.
 
 The plugin starts with no allowed folders. For a manual marketplace install,
@@ -88,5 +88,5 @@ To undo: `claude plugin uninstall sign-my-app@klarseal` or
 `codex plugin remove sign-my-app@klarseal`, then delete the clone folder from
 step 2 too; Claude Code otherwise keeps loading it from its skills folder. Saying
 "Forget signing trust for this project" removes
-Always trust. If tag `v1.1.0` cannot be fetched, stop and tell the person; do not
+Always trust. If tag `v1.1.1` cannot be fetched, stop and tell the person; do not
 silently install a different ref.
